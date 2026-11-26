@@ -39,14 +39,29 @@ cp AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 # Con identidad estable el designated requirement no depende del cdhash, asi que
 # el permiso de Accesibilidad sobrevive a los rebuilds. Sin ella, cae a ad-hoc
 # (cdhash) y el permiso se pierde en cada recompilacion.
-SIGN_ID="${PODSMUTE_SIGN_ID:-PodsMute Self-Signed}"
-if security find-identity -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
+#
+# macOS 27: AMFI ya NO deja ejecutar binarios firmados con un certificado
+# autofirmado (OS_REASON_CODESIGNING, "unknown certificate chain"), asi que
+# solo sirven identidades con cadena de Apple. Default: el certificado gratuito
+# "Apple Development" (Xcode > Settings > Accounts > Manage Certificates > +).
+# Se puede forzar otra con PODSMUTE_SIGN_ID. Solo se aceptan identidades VALIDAS
+# (security find-identity -v).
+VALID_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if [ -n "${PODSMUTE_SIGN_ID:-}" ]; then
+    SIGN_ID="$PODSMUTE_SIGN_ID"
+else
+    # Primer "Apple Development: ..." valido, por su hash SHA-1 (sin ambiguedad
+    # si hay varios con el mismo nombre).
+    SIGN_ID="$(printf '%s\n' "$VALID_IDS" | awk '/"Apple Development: /{print $2; exit}')"
+fi
+if [ -n "$SIGN_ID" ] && printf '%s\n' "$VALID_IDS" | grep -qF "$SIGN_ID"; then
     echo "==> Codesigning con identidad estable: $SIGN_ID"
     codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_DIR"
 else
-    echo "==> [WARN] Identidad '$SIGN_ID' no encontrada; firmando ad-hoc."
+    echo "==> [WARN] Sin identidad de firma valida; firmando ad-hoc."
     echo "    [WARN] El permiso de Accesibilidad se perdera en cada rebuild."
-    echo "    [WARN] Para arreglarlo, una sola vez: ./tools/make-signing-cert.sh"
+    echo "    [WARN] Para arreglarlo, una sola vez: crear el certificado gratuito"
+    echo "    [WARN] 'Apple Development' en Xcode > Settings > Accounts."
     codesign --force --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
 fi
 
