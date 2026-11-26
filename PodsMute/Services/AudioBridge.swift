@@ -51,6 +51,10 @@ final class AudioBridge {
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
     private var restartPending = false
+    // Device the capture engine bound to at start (the default input then).
+    private var captureDeviceID: AudioDeviceID = kAudioObjectUnknown
+    // Timestamps of recent config-change rebuilds, for backoff.
+    private var recentRestarts: [Date] = []
 
     // Building fresh engines posts AVAudioEngineConfigurationChange itself;
     // ignore that echo or restarts would loop.
@@ -86,9 +90,11 @@ final class AudioBridge {
         }
         // Capturing the default input while it IS the virtual device would
         // feed the device back into itself.
-        guard Self.defaultInputID() != outDev else {
+        let inDev = Self.defaultInputID()
+        guard inDev != outDev else {
             print("[AudioBridge] default input is the virtual device; not bridging"); return false
         }
+        captureDeviceID = inDev
 
         // The capture node's native format is invalid (0 Hz / 0 ch) for a beat
         // while the input renegotiates — typically AirPods switching to HFP the
@@ -206,14 +212,45 @@ final class AudioBridge {
             guard let self = self, self.running, !self.restartPending,
                   Date().timeIntervalSince(self.lastStartAttempt) > 1.0 else { return }
             self.restartPending = true
-            print("[AudioBridge] engine configuration changed; restarting")
-            // Let the HAL settle before rebuilding on the new device.
+            // Let the HAL settle before deciding whether a rebuild is needed.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 self.restartPending = false
-                self.stop()
-                self.announceNextStart = true
-                self.start()
+                guard self.running else { return }   // stopped meanwhile: call ended
+
+                // Pinning the playback engine to BlackHole while the default
+                // output runs at another sample rate (AirPods in HFP: 24 kHz vs
+                // BlackHole 48 kHz) posts this notification on EVERY fresh
+                // engine, yet both keep running. Rebuilding on it looped forever
+                // (restart every ~1.3s → choppy audio in the meeting). Only
+                // rebuild when something actually broke: an engine stopped, or
+                // the default input moved to another device.
+                let inputMoved = Self.defaultInputID() != self.captureDeviceID
+                if self.captureEngine.isRunning, self.playbackEngine.isRunning, !inputMoved {
+                    print("[AudioBridge] engine configuration changed; engines still running, ignored")
+                    return
+                }
+                print("[AudioBridge] engine configuration changed (inputMoved=\(inputMoved)); restarting")
+                self.rebuildWithBackoff()
             }
+        }
+    }
+
+    /// Rebuild the engines, spacing out back-to-back rebuilds: each one reopens
+    /// the Bluetooth mic, and rebuilding in a tight loop chops the audio up.
+    private func rebuildWithBackoff() {
+        let now = Date()
+        recentRestarts = recentRestarts.filter { now.timeIntervalSince($0) < 30 } + [now]
+        let n = recentRestarts.count
+        let delay = n <= 2 ? 0 : min(0.5 * pow(2, Double(n - 3)), 8)
+        if delay > 0 {
+            print("[AudioBridge] \(n) restarts in 30s; backing off \(delay)s")
+        }
+        let gen = startGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, self.running, self.startGeneration == gen else { return }
+            self.stop()
+            self.announceNextStart = true
+            self.start()
         }
     }
 
